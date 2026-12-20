@@ -4,11 +4,13 @@
 package library
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -41,9 +43,32 @@ type Library struct {
 	Drive map[string]any
 }
 
+// ThumbnailKey is the field holding calibre's cover thumbnail
+// ([width, height, base64 JPEG]). It is never kept in memory or in
+// metadata.calibre: with a few hundred books it makes the file tens of MB,
+// and loading that runs the Kindle out of memory.
+const ThumbnailKey = "thumbnail"
+
+// Open reads the book list, dropping thumbnails as it goes.
 func Open(root string) (*Library, error) {
+	return OpenEach(root, nil)
+}
+
+// OpenEach is Open, but first calls thumb (if not nil) for every book that
+// still carries a thumbnail, with the book's absolute path, so the caller can
+// use the image (e.g. write a missing cover) before it is dropped. Books are
+// decoded one at a time, so memory use stays low even for a large file
+// written by an older version or by calibre's USB driver.
+func OpenEach(root string, thumb func(abs string, b Book)) (*Library, error) {
 	l := &Library{Root: root}
-	if err := readJSON(filepath.Join(root, MetadataFile), &l.Books); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err := readBooks(filepath.Join(root, MetadataFile), func(b Book) {
+		if b[ThumbnailKey] != nil && thumb != nil {
+			thumb(l.Abs(b.LPath()), b)
+		}
+		delete(b, ThumbnailKey)
+		l.Books = append(l.Books, b)
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%s: %w", MetadataFile, err)
 	}
 	if err := readJSON(filepath.Join(root, DriveinfoFile), &l.Drive); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -56,6 +81,40 @@ func Open(root string) (*Library, error) {
 		l.Drive["device_store_uuid"] = newUUID()
 	}
 	return l, nil
+}
+
+// readBooks streams a JSON list of books from p, calling each per book.
+// An empty file or a JSON null is an empty list.
+func readBooks(p string, each func(Book)) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	d := json.NewDecoder(bufio.NewReaderSize(f, 64<<10))
+	d.UseNumber()
+	tok, err := d.Token()
+	switch {
+	case err == io.EOF:
+		return nil
+	case err != nil:
+		return err
+	case tok == nil:
+		return nil
+	case tok != json.Delim('['):
+		return fmt.Errorf("expected a list, got %v", tok)
+	}
+	for d.More() {
+		var b Book
+		if err := d.Decode(&b); err != nil {
+			return err
+		}
+		if b != nil {
+			each(b)
+		}
+	}
+	_, err = d.Token() // closing ]
+	return err
 }
 
 func readJSON(p string, v any) error {
@@ -98,6 +157,9 @@ func (l *Library) Save() error {
 	if l.Books == nil {
 		l.Books = []Book{}
 	}
+	for _, b := range l.Books {
+		delete(b, ThumbnailKey)
+	}
 	return writeJSON(filepath.Join(l.Root, MetadataFile), l.Books)
 }
 
@@ -127,8 +189,10 @@ func (l *Library) Get(lpath string) Book {
 	return nil
 }
 
-// Put adds or replaces a book, keyed by lpath.
+// Put adds or replaces a book, keyed by lpath. Its thumbnail is dropped, so
+// use it (e.g. write the cover) before calling Put.
 func (l *Library) Put(b Book) {
+	delete(b, ThumbnailKey)
 	if i := l.Index(b.LPath()); i >= 0 {
 		l.Books[i] = b
 		return

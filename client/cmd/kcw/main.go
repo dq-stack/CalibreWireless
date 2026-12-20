@@ -98,16 +98,47 @@ func run(o options, cfg session.Config) error {
 
 	// Local housekeeping first: it doesn't need calibre, so a tap fixes
 	// covers and page numbers even when calibre isn't found.
-	lib, err := library.Open(o.root)
+	// This can take a while on a large library, so say something first;
+	// otherwise it looks as if nothing is happening.
+	status("Preparing library…")
+	since := func(t time.Time) time.Duration { return time.Since(t).Round(100 * time.Millisecond) }
+	t := time.Now()
+	covers := kindle.Covers{Root: o.root}
+	restoreCovers(covers, "start")
+	defer restoreCovers(covers, "exit")
+	log.Printf("cover check took %s", since(t))
+	t = time.Now()
+	// Thumbnails are dropped from metadata.calibre as it loads (they can run
+	// the Kindle out of memory); a book that still has one is used first to
+	// add its cover and page numbers if they are missing.
+	thumbs, coversAdded, pagesAdded := 0, 0, 0
+	lib, err := library.OpenEach(o.root, func(abs string, b library.Book) {
+		thumbs++
+		// Only books calibre sent carry a thumbnail (not Amazon purchases).
+		if !kindle.HasCover(abs) {
+			return
+		}
+		if _, err := os.Stat(abs); err != nil {
+			return // gone; Prune drops it when calibre connects
+		}
+		if addCover(covers, abs, b[library.ThumbnailKey]) {
+			coversAdded++
+		}
+		if o.apnx && addPageNumbers(abs, b.LPath()) {
+			pagesAdded++
+		}
+	})
 	if err != nil {
 		return err
 	}
-	log.Printf("%d books in %s", len(lib.Books), library.MetadataFile)
-	covers := kindle.Covers{Root: o.root}
-	fixCovers(covers, lib, "start")
-	defer fixCovers(covers, lib, "exit")
-	if o.apnx {
-		addPageNumbers(lib)
+	log.Printf("%d books in %s, loaded in %s", len(lib.Books), library.MetadataFile, since(t))
+	if thumbs > 0 {
+		log.Printf("dropped %d thumbnail(s) from %s; added %d cover(s), page numbers for %d book(s)",
+			thumbs, library.MetadataFile, coversAdded, pagesAdded)
+		// Write the list back now so later starts don't load thumbnails again.
+		if err := lib.Save(); err != nil {
+			log.Printf("saving book list: %v", err)
+		}
 	}
 
 	local := discover.LocalAddrs()
@@ -263,9 +294,8 @@ func run(o options, cfg session.Config) error {
 	return err
 }
 
-// fixCovers puts back covers the Kindle replaced (the Amazon cover bug) and
-// writes covers for calibre books that have none yet.
-func fixCovers(c kindle.Covers, lib *library.Library, when string) {
+// restoreCovers puts back covers the Kindle replaced (the Amazon cover bug).
+func restoreCovers(c kindle.Covers, when string) {
 	restored, err := c.Restore()
 	if err != nil {
 		log.Printf("cover restore (%s): %v", when, err)
@@ -273,48 +303,35 @@ func fixCovers(c kindle.Covers, lib *library.Library, when string) {
 	for _, n := range restored {
 		log.Printf("cover restored (%s): %s", when, n)
 	}
-	added := 0
-	for _, b := range lib.Books {
-		abs := lib.Abs(b.LPath())
-		if b["thumbnail"] == nil || !kindle.HasCover(abs) {
-			continue
-		}
-		missing, err := c.NotCached(abs)
-		if err != nil || !missing {
-			continue
-		}
-		if name, err := c.Write(abs, b["thumbnail"]); err == nil {
-			log.Printf("cover added (%s): %s", when, name)
-			added++
-		}
-	}
-	if len(restored) > 0 || added > 0 {
-		log.Printf("covers (%s): %d restored, %d added", when, len(restored), added)
-	}
 }
 
-// addPageNumbers writes page numbers for calibre books that have none.
-func addPageNumbers(lib *library.Library) {
-	added := 0
-	for _, b := range lib.Books {
-		abs := lib.Abs(b.LPath())
-		// Only books calibre sent (they carry a cover); not Amazon purchases.
-		if b["thumbnail"] == nil || !kindle.HasCover(abs) {
-			continue
-		}
-		if _, err := os.Stat(kindle.APNXPath(abs)); err == nil {
-			continue
-		}
-		if n, err := kindle.WriteAPNX(abs, abs); err != nil {
-			log.Printf("page numbers for %s: %v", b.LPath(), err)
-		} else {
-			log.Printf("page numbers added: %s (%d pages)", b.LPath(), n)
-			added++
-		}
+// addCover writes the cover for a calibre book that has none yet in the
+// cover-bug cache.
+func addCover(c kindle.Covers, abs string, thumb any) bool {
+	missing, err := c.NotCached(abs)
+	if err != nil || !missing {
+		return false
 	}
-	if added > 0 {
-		log.Printf("page numbers added for %d book(s)", added)
+	name, err := c.Write(abs, thumb)
+	if err != nil {
+		return false
 	}
+	log.Printf("cover added: %s", name)
+	return true
+}
+
+// addPageNumbers writes page numbers for a calibre book that has none.
+func addPageNumbers(abs, lpath string) bool {
+	if _, err := os.Stat(kindle.APNXPath(abs)); err == nil {
+		return false
+	}
+	n, err := kindle.WriteAPNX(abs, abs)
+	if err != nil {
+		log.Printf("page numbers for %s: %v", lpath, err)
+		return false
+	}
+	log.Printf("page numbers added: %s (%d pages)", lpath, n)
+	return true
 }
 
 var readStore *readsync.Store
