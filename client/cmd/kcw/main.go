@@ -98,9 +98,16 @@ func run(o options, cfg session.Config) error {
 
 	// Local housekeeping first: it doesn't need calibre, so a tap fixes
 	// covers and page numbers even when calibre isn't found.
+	// This can take a while on a large library, so say something first;
+	// otherwise it looks as if nothing is happening.
+	status("Preparing library…")
+	since := func(t time.Time) time.Duration { return time.Since(t).Round(100 * time.Millisecond) }
+	t := time.Now()
 	covers := kindle.Covers{Root: o.root}
 	restoreCovers(covers, "start")
 	defer restoreCovers(covers, "exit")
+	log.Printf("cover check took %s", since(t))
+	t = time.Now()
 	// Thumbnails are dropped from metadata.calibre as it loads (they can run
 	// the Kindle out of memory); a book that still has one is used first to
 	// add its cover and page numbers if they are missing.
@@ -124,7 +131,7 @@ func run(o options, cfg session.Config) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("%d books in %s", len(lib.Books), library.MetadataFile)
+	log.Printf("%d books in %s, loaded in %s", len(lib.Books), library.MetadataFile, since(t))
 	if thumbs > 0 {
 		log.Printf("dropped %d thumbnail(s) from %s; added %d cover(s), page numbers for %d book(s)",
 			thumbs, library.MetadataFile, coversAdded, pagesAdded)
